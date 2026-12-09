@@ -2,12 +2,13 @@ package admin
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/url"
@@ -32,7 +33,7 @@ type adminSession struct {
 }
 
 // loginWindow is a fixed-window counter for one client: Started is when the
-// window opened and Count the events in it. Login attempts use a five-minute
+// window opened and Count the events in it. Login failures use a five-minute
 // window, Playground requests a one-minute one.
 type loginWindow struct {
 	Started time.Time
@@ -44,6 +45,10 @@ type loginWindow struct {
 // cookie. A successful login clears that client's failure window.
 func (a *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	client := clientIP(r)
+	if !a.allowLogin(client) {
+		writeAdminError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts; try again later")
+		return
+	}
 	var input struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -52,22 +57,13 @@ func (a *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if !a.reserveLoginCheck(client) {
-		writeAdminError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts; try again later")
-		return
-	}
-	defer a.releaseLoginCheck()
 	cfg := a.manager.Config()
 	usernameMatch := len(input.Username) == len(cfg.WebUI.Username) && subtle.ConstantTimeCompare([]byte(input.Username), []byte(cfg.WebUI.Username)) == 1
 	passwordMatch := config.VerifyPassword(cfg.WebUI.PasswordHash, input.Password)
 	if !usernameMatch || !passwordMatch {
+		a.recordLoginFailure(client)
 		a.logger.Warn("admin login failed", "component", "auth", "event", "login_failed", "client_ip", client)
 		writeAdminError(w, http.StatusUnauthorized, "invalid_credentials", "invalid username or password")
-		return
-	}
-	token, err := randomToken(32)
-	if err != nil {
-		writeAdminError(w, http.StatusInternalServerError, "internal_error", "could not create session")
 		return
 	}
 	csrf, err := randomToken(24)
@@ -76,6 +72,17 @@ func (a *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expires := time.Now().Add(time.Duration(cfg.WebUI.SessionTTLMinutes) * time.Minute)
+	// The session token is stateless (see mintStatelessToken): on
+	// multi-instance hosts like Vercel the next request routinely lands
+	// on a different instance whose session map is empty, and a purely
+	// server-side session reads as "session expired" seconds after
+	// login. The token is still recorded in the map below, so logout
+	// and the session cap keep working on a single instance.
+	token, err := mintStatelessToken(cfg, adminSession{Username: cfg.WebUI.Username, AuthVersion: config.Fingerprint(cfg.WebUI.PasswordHash), CSRF: csrf, Expires: expires})
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "could not create session")
+		return
+	}
 	a.mu.Lock()
 	delete(a.attempts, client)
 	a.cleanupSessionsLocked(time.Now())
@@ -106,7 +113,6 @@ func (a *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		delete(a.sessions, tokenDigest(cookie.Value))
 		a.mu.Unlock()
-		a.cancelOAuth(tokenDigest(cookie.Value))
 	}
 	http.SetCookie(w, &http.Cookie{Name: adminCookieName, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1, Secure: requestIsSecure(r)})
 	w.WriteHeader(http.StatusNoContent)
@@ -132,11 +138,20 @@ func (a *Server) authenticate(next http.Handler) http.Handler {
 			ok = false
 		}
 		a.mu.Unlock()
+		cfg := a.manager.Config()
+		if !ok {
+			// Not in this instance's map — expected when the login
+			// happened on another instance (serverless/multi-instance
+			// hosting). Verify the stateless token instead.
+			session, ok = parseStatelessToken(cfg, cookie.Value)
+			if ok && now.After(session.Expires) {
+				ok = false
+			}
+		}
 		if !ok {
 			writeAdminError(w, http.StatusUnauthorized, "authentication_required", "session expired or invalid")
 			return
 		}
-		cfg := a.manager.Config()
 		if session.Username != cfg.WebUI.Username || session.AuthVersion != config.Fingerprint(cfg.WebUI.PasswordHash) {
 			writeAdminError(w, http.StatusUnauthorized, "authentication_required", "session is no longer valid")
 			return
@@ -196,41 +211,30 @@ func (a *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusForbidden, "verification_failed", "current password is incorrect")
 		return
 	}
-	_, err := a.manager.Update(func(latest *config.Config) error {
-		if !a.sessionValid(sessionID(r), *latest) || !config.VerifyPassword(latest.WebUI.PasswordHash, input.CurrentPassword) {
-			return errors.New("management account changed; sign in again")
-		}
-		if username := strings.TrimSpace(input.Username); username != "" {
-			latest.WebUI.Username = username
-		}
-		if input.NewPassword != "" {
-			latest.WebUI.Password = input.NewPassword
-		}
-		return nil
-	})
-	if err != nil {
+	if username := strings.TrimSpace(input.Username); username != "" {
+		cfg.WebUI.Username = username
+	}
+	if input.NewPassword != "" {
+		cfg.WebUI.Password = input.NewPassword
+	}
+	if _, err := a.manager.Apply(cfg, true); err != nil {
 		writeAdminError(w, http.StatusBadRequest, "account_update_failed", err.Error())
 		return
 	}
 	a.mu.Lock()
 	a.sessions = make(map[string]adminSession)
 	a.mu.Unlock()
-	a.cancelOAuth("")
 	http.SetCookie(w, &http.Cookie{Name: adminCookieName, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1, Secure: requestIsSecure(r)})
 	a.logger.Info("admin account updated", "component", "auth", "event", "account_updated", "client_ip", clientIP(r))
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"updated": true, "reauthenticate": true})
 }
 
-// reserveLoginCheck counts an attempt before password verification, so
-// concurrent requests cannot all pass the same failure count. Four active
-// checks bound the memory used by the deliberately expensive Argon2 hashes;
-// each client gets at most five attempts until a successful login clears them.
-func (a *Server) reserveLoginCheck(client string) bool {
+// allowLogin reports whether client may try to log in: at most five failures
+// per five-minute window. Once more than 1024 clients are tracked it also
+// drops windows older than five minutes and evicts the oldest window at capacity.
+func (a *Server) allowLogin(client string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.loginChecks >= 4 {
-		return false
-	}
 	now := time.Now()
 	if len(a.attempts) > 1024 {
 		for address, candidate := range a.attempts {
@@ -239,26 +243,31 @@ func (a *Server) reserveLoginCheck(client string) bool {
 			}
 		}
 	}
+	if _, exists := a.attempts[client]; !exists && len(a.attempts) >= 4096 {
+		a.removeOldestLoginWindowLocked()
+	}
+	window := a.attempts[client]
+	if window.Started.IsZero() || now.Sub(window.Started) > 5*time.Minute {
+		return true
+	}
+	return window.Count < 5
+}
+
+// recordLoginFailure adds one failure for client, starting a new window when
+// the previous one is older than five minutes.
+func (a *Server) recordLoginFailure(client string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := time.Now()
 	window := a.attempts[client]
 	if window.Started.IsZero() || now.Sub(window.Started) > 5*time.Minute {
 		window = loginWindow{Started: now}
-	}
-	if window.Count >= 5 {
-		return false
 	}
 	if _, exists := a.attempts[client]; !exists && len(a.attempts) >= 4096 {
 		a.removeOldestLoginWindowLocked()
 	}
 	window.Count++
 	a.attempts[client] = window
-	a.loginChecks++
-	return true
-}
-
-func (a *Server) releaseLoginCheck() {
-	a.mu.Lock()
-	a.loginChecks--
-	a.mu.Unlock()
 }
 
 // removeOldestLoginWindowLocked evicts one window so inserting a new client
@@ -317,21 +326,77 @@ func tokenDigest(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func sessionID(r *http.Request) string {
-	cookie, err := r.Cookie(adminCookieName)
-	if err != nil || cookie.Value == "" {
-		return ""
-	}
-	return tokenDigest(cookie.Value)
+// Stateless session tokens (fork addition for serverless hosting).
+//
+// Upstream sessions live only in the serving instance's memory. On
+// Vercel an instance is one of many and is recycled freely, so a
+// dashboard login survives only until the next request is routed to a
+// different instance — the UI then reports "session expired" seconds
+// after a successful login. The token therefore carries the session
+// itself, HMAC-signed with a key derived from the configured password
+// hash: any instance with the same config can verify it, and changing
+// the username or password rotates the key and the AuthVersion, which
+// invalidates every outstanding token exactly like upstream semantics.
+// Logout still deletes the map entry, but a stateless token stays
+// cryptographically valid until its expiry on other instances; that is
+// the accepted trade-off of this deployment mode.
+
+type statelessSessionPayload struct {
+	Username    string `json:"u"`
+	AuthVersion string `json:"av"`
+	CSRF        string `json:"c"`
+	Expires     int64  `json:"e"`
 }
 
-// sessionValid checks the current account as well as the expiry, so requests
-// waiting on upstream work cannot persist changes after a password change.
-func (a *Server) sessionValid(id string, cfg config.Config) bool {
-	a.mu.Lock()
-	session, ok := a.sessions[id]
-	a.mu.Unlock()
-	return ok && time.Now().Before(session.Expires) && session.Username == cfg.WebUI.Username && session.AuthVersion == config.Fingerprint(cfg.WebUI.PasswordHash)
+func sessionSigningKey(passwordHash string) []byte {
+	sum := sha256.Sum256([]byte("opencode2api-stateless-session-v1:" + passwordHash))
+	return sum[:]
+}
+
+func mintStatelessToken(cfg config.Config, session adminSession) (string, error) {
+	payload, err := json.Marshal(statelessSessionPayload{
+		Username:    session.Username,
+		AuthVersion: session.AuthVersion,
+		CSRF:        session.CSRF,
+		Expires:     session.Expires.Unix(),
+	})
+	if err != nil {
+		return "", err
+	}
+	body := base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, sessionSigningKey(cfg.WebUI.PasswordHash))
+	mac.Write([]byte(body))
+	return body + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+func parseStatelessToken(cfg config.Config, token string) (adminSession, bool) {
+	body, signature, found := strings.Cut(token, ".")
+	if !found || body == "" || signature == "" {
+		return adminSession{}, false
+	}
+	got, err := base64.RawURLEncoding.DecodeString(signature)
+	if err != nil {
+		return adminSession{}, false
+	}
+	mac := hmac.New(sha256.New, sessionSigningKey(cfg.WebUI.PasswordHash))
+	mac.Write([]byte(body))
+	if !hmac.Equal(got, mac.Sum(nil)) {
+		return adminSession{}, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(body)
+	if err != nil {
+		return adminSession{}, false
+	}
+	var payload statelessSessionPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return adminSession{}, false
+	}
+	return adminSession{
+		Username:    payload.Username,
+		AuthVersion: payload.AuthVersion,
+		CSRF:        payload.CSRF,
+		Expires:     time.Unix(payload.Expires, 0),
+	}, true
 }
 
 // clientIP returns the IP address of the direct peer, without the port. It

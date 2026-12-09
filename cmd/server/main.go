@@ -147,7 +147,6 @@ func writeConfig(dir, listen string) (string, error) {
 		},
 		"retry":       map[string]any{"max_attempts": 3, "timeout_seconds": 120},
 		"models":      map[string]any{"refresh_seconds": 300, "protocols": map[string]any{}, "free_only": false, "active_probes": false},
-		"free_quota":  map[string]any{"assumed_daily_limit": 200},
 		"performance": map[string]any{"max_idle_conns": 256, "max_idle_conns_per_host": 64, "max_conns_per_host": 0, "idle_conn_timeout_seconds": 120, "connect_timeout_seconds": 5, "failure_cooldown_seconds": 15, "attempt_timeout_seconds": 0, "first_event_timeout_seconds": 0, "max_anonymous_exits": 8, "free_tier_block_seconds": 900},
 		"logging":     map[string]any{"level": "info", "ring_size": 500, "dump_request_bodies": false},
 		// The WebUI is mounted on the same port as the API (see main), so
@@ -158,9 +157,9 @@ func writeConfig(dir, listen string) (string, error) {
 		"prefer":    prefer,
 		"reasoning": map[string]any{"effort": "high", "effort_by_model": map[string]any{}},
 		"rotation": map[string]any{
-			"sota":   map[string]any{"alias": "sota", "order": []string{"deepseek-v4.1-flash", "glm-5.3", "grok-4.6", "kimi-k3", "qwen3.8-max"}},
-			"sweet":  map[string]any{"alias": "sweet", "order": []string{}},
-			"custom": []any{}, "first_output_seconds": 30,
+			"sota":                 map[string]any{"alias": "sota", "order": []string{"deepseek-v4.1-flash", "glm-5.3", "grok-4.6", "kimi-k3", "qwen3.8-max"}},
+			"sweet":                map[string]any{"alias": "sweet", "order": []string{}},
+			"first_output_seconds": 30,
 		},
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
@@ -319,9 +318,14 @@ func main() {
 	hub := telemetry.LogHub(cfg.Logging.RingSize)
 	redactor := config.SecretRedactor()
 	redactor.Replace(cfg)
-	logger := telemetry.StructuredLogger(level, hub, redactor)
+	logFile := telemetry.NewLogFile()
+	defer logFile.Close()
+	logger := telemetry.StructuredLogger(level, hub, redactor, logFile)
+	if err := logFile.Apply(cfg.LogFilePath(configPath)); err != nil {
+		logger.Warn("log file path could not be applied; console logging continues", "component", "logging", "event", "log_file_open_failed", "error", err)
+	}
 	monitor := telemetry.Monitor()
-	manager, err := gateway.RuntimeManager(ctx, configPath, cfg, logger, monitor, hub, redactor, level)
+	manager, err := gateway.RuntimeManager(ctx, configPath, cfg, logger, monitor, hub, redactor, level, logFile)
 	if err != nil {
 		logger.Error("failed to initialize runtime", "error", err)
 		os.Exit(1)
